@@ -1,0 +1,47 @@
+{
+  "name": "dsh-watchtower-cj",
+  "version": "0.1.1",
+  "description": "守护塔：把 DS 的自动备份、QQ/SnowLuma 自愈和开关面板收进一个插件，不再依赖桌面 bat 和 Windows 计划任务。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/changjiang91/dsh-watchtower-cj.git"
+  },
+  "homepage": "https://github.com/changjiang91/dsh-watchtower-cj#readme",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "tests"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "watchdog",
+    "backup",
+    "守护"
+  ],
+  "author": {
+    "name": "changjiang91"
+  }
+}
