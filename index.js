@@ -4,9 +4,14 @@
  * 把原来散在桌面 bat / PowerShell / Windows 计划任务里的三件事收进一个插件：
  *
  *   1) 自动备份：到点跑 maintenance.py daily / weekly（不再靠计划任务）
- *   2) 自愈：QQ、SnowLuma、OneBot 端口定时体检；SnowLuma 掉线自动重启
- *      （QQ 默认只报告不自动弹，会弹登录框，容易吓人，可在面板里打开）
- *   3) 面板：设置 → 守护塔，看状态、开关、手动触发
+ *   2) 自愈：按你自己配的「守护目标」逐个探活，掉了按目标自己的方式拉起来
+ *   3) 面板：设置 → 守护塔，加/改/删目标，看状态、手动触发
+ *
+ * 为什么改成「目标列表」：
+ *   以前写死了 SnowLuma 端口 + QQ 进程两件事，可每个人让 DS 说话的路子不一样 ——
+ *   有人用 SnowLuma 挂 NapCat，有人直接用 NapCat，有人走微信，有人自己写了个 HTTP 桥。
+ *   现在每个目标自己说明：查什么（端口/进程/命令行/HTTP/命令）、掉了怎么拉、
+ *   要不要拉、冷却多久。加目标不用改代码。
  *
  * 实话实说它的短板：插件活在 DS 进程里，DS 一崩它也就停了。
  * 所以「DS 挂了也要备份」这种场景，理论上还得配合计划任务；本插件只保证
@@ -16,14 +21,28 @@
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
-import { runFile, startDetached, isQQRunning, findSnowluma, checkPort, killPid, establishedCount } from './lib/probe.js'
+import {
+  runFile,
+  startDetached,
+  probeTarget,
+  startTarget,
+  stopTarget,
+  establishedCount,
+} from './lib/probe.js'
 import { dueDaily, dueWeekly, clockText } from './lib/schedule.js'
 import { createTrustFence } from './lib/trust-fence.js'
+import {
+  defaultTargets,
+  normalizeTarget,
+  migrateLegacy,
+  presets,
+  describeTarget,
+  newId,
+} from './lib/targets.js'
 
 export const name = 'dsh-watchtower-cj'
 
 const TICK_MS = 30_000
-const RESTART_COOLDOWN_MS = 10 * 60_000
 
 // 默认值一律按「当前用户主目录」推导，包里不写死任何人的绝对路径。
 const HOME = process.env.USERPROFILE || process.env.HOME || homedir()
@@ -33,16 +52,9 @@ const DEFAULTS = {
   guard: {
     enabled: true,
     intervalSec: 120,
-    // QQ 可执行文件路径留空：需要自动拉起 QQ 时在配置里填自己的路径
-    qq: { enabled: false, exe: '' },
-    snowluma: {
-      enabled: true,
-      dir: join(HOME, 'SnowLuma', 'app'),
-      nodeExe: join(HOME, 'SnowLuma', 'app', 'node.exe'),
-      port: 5099,
-    },
     bridgePort: 8643,
   },
+  targets: defaultTargets(HOME),
   backup: {
     enabled: true,
     dailyAt: '04:00',
@@ -64,24 +76,41 @@ function isObj(v) {
   return v && typeof v === 'object' && !Array.isArray(v)
 }
 
+/** 从一层配置里取出目标列表：新格式优先，老格式负责翻译，都没有就返回 null */
+function targetsOfLayer(layer) {
+  if (!isObj(layer)) return null
+  if (Array.isArray(layer.targets)) return layer.targets.map((t) => normalizeTarget(t))
+  if (isObj(layer.guard) && (isObj(layer.guard.snowluma) || isObj(layer.guard.qq))) {
+    return migrateLegacy(layer.guard, HOME)
+  }
+  return null
+}
+
 function mergeConfig(raw, overrides) {
   const cfg = JSON.parse(JSON.stringify(DEFAULTS))
   const layers = [raw, overrides]
   for (const layer of layers) {
     if (!isObj(layer)) continue
     for (const [k, v] of Object.entries(layer)) {
+      if (k === 'targets') continue
       if (isObj(v) && isObj(cfg[k])) cfg[k] = { ...cfg[k], ...v }
       else if (v !== undefined) cfg[k] = v
     }
   }
   cfg.guard = { ...DEFAULTS.guard, ...(cfg.guard || {}) }
-  cfg.guard.qq = { ...DEFAULTS.guard.qq, ...(cfg.guard.qq || {}) }
-  cfg.guard.snowluma = { ...DEFAULTS.guard.snowluma, ...(cfg.guard.snowluma || {}) }
+  delete cfg.guard.snowluma
+  delete cfg.guard.qq
   cfg.backup = { ...DEFAULTS.backup, ...(cfg.backup || {}) }
   cfg.guard.intervalSec = Math.max(30, Number(cfg.guard.intervalSec) || 120)
   cfg.backup.timeoutSec = Math.max(60, Number(cfg.backup.timeoutSec) || 900)
+
+  // 目标：面板存的优先，其次 cordis 配置，最后默认两条
+  const merged = targetsOfLayer(overrides) || targetsOfLayer(raw) || defaultTargets(HOME)
+  cfg.targets = merged.map((t) => normalizeTarget(t))
   return cfg
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms).unref?.())
 
 export function apply(ctx, rawConfig) {
   const logger = ctx?.logger
@@ -101,9 +130,10 @@ export function apply(ctx, rawConfig) {
     overrides: {},
     dailyLast: 0,
     weeklyLast: 0,
-    guard: { at: 0, qq: false, snowluma: false, bridge: 0, bridgeOk: true, qqOk: true },
-    counters: { snowluma: 0, qq: 0, backup: 0 },
-    cooldown: { snowluma: 0, qq: 0 },
+    guard: { at: 0, bridge: 0, bridgeOk: true },
+    targets: {},
+    counters: {},
+    cooldown: {},
     backup: { lastAt: 0, lastArg: '', lastOk: null, lastNote: '' },
     log: [],
   }
@@ -116,7 +146,9 @@ export function apply(ctx, rawConfig) {
         if (Number.isFinite(saved.dailyLast)) state.dailyLast = saved.dailyLast
         if (Number.isFinite(saved.weeklyLast)) state.weeklyLast = saved.weeklyLast
         if (isObj(saved.guard)) state.guard = { ...state.guard, ...saved.guard }
-        if (isObj(saved.counters)) state.counters = { ...state.counters, ...saved.counters }
+        if (isObj(saved.targets)) state.targets = saved.targets
+        if (isObj(saved.counters)) state.counters = saved.counters
+        if (isObj(saved.cooldown)) state.cooldown = saved.cooldown
         if (isObj(saved.backup)) state.backup = { ...state.backup, ...saved.backup }
         if (Array.isArray(saved.log)) state.log = saved.log.slice(-200)
       }
@@ -157,40 +189,34 @@ export function apply(ctx, rawConfig) {
   // ---------------------------------------------------------------- 自愈
   let guardBusy = false
 
-  const cooldownFree = (key) => Date.now() - (state.cooldown[key] || 0) > RESTART_COOLDOWN_MS
+  const findTarget = (id) => cfg.targets.find((t) => t.id === id) || null
 
-  async function restartSnowluma(reason) {
-    if (!cooldownFree('snowluma')) {
-      pushLog(`SnowLuma 需要重启（${reason}），但 10 分钟内已经重启过，先等`)
-      return { ok: false, note: '冷却中' }
-    }
-    const found = await findSnowluma('SnowLuma')
-    if (found.running && found.pid) {
-      await killPid(found.pid)
-      await new Promise((r) => setTimeout(r, 2500))
-    }
-    const started = startDetached(cfg.guard.snowluma.nodeExe, ['index.mjs'], { cwd: cfg.guard.snowluma.dir })
-    state.cooldown.snowluma = Date.now()
-    if (started.ok) {
-      state.counters.snowluma = (state.counters.snowluma || 0) + 1
-      pushLog(`SnowLuma 已重启（${reason}），pid=${started.pid ?? '?'}`)
-      return { ok: true, pid: started.pid ?? null }
-    }
-    pushLog(`SnowLuma 启动失败（${reason}）：${started.error}`)
-    return { ok: false, error: started.error }
+  function cooldownLeft(t) {
+    const last = Number(state.cooldown?.[t.id] || 0)
+    const left = (t.cooldownSec || 600) * 1000 - (Date.now() - last)
+    return left > 0 ? Math.ceil(left / 1000) : 0
   }
 
-  async function startQQ() {
-    if (!cfg.guard.qq.exe) return { ok: false, note: '没配置 QQ.exe 路径，跳过' }
-    if (!cooldownFree('qq')) return { ok: false, note: '冷却中' }
-    const started = startDetached(cfg.guard.qq.exe, [])
-    state.cooldown.qq = Date.now()
+  /** 重启一个目标：先按它自己的停止方式停掉，再按启动方式拉起来 */
+  async function restartTarget(t, reason) {
+    const left = cooldownLeft(t)
+    if (left > 0) {
+      pushLog(`${t.name} 需要重启（${reason}），但还在冷却，${left}s 后再试`)
+      return { ok: false, note: `冷却中 ${left}s` }
+    }
+    if (t.stop && t.stop.kind !== 'none') {
+      const stopped = await stopTarget(t)
+      if (stopped.ok === false) pushLog(`${t.name} 停止时出岔子：${stopped.error || stopped.note || '未知'}`)
+      await sleep(2000)
+    }
+    const started = await startTarget(t)
+    state.cooldown = { ...(state.cooldown || {}), [t.id]: Date.now() }
     if (started.ok) {
-      state.counters.qq = (state.counters.qq || 0) + 1
-      pushLog(`QQ 已拉起，pid=${started.pid ?? '?'}`)
+      state.counters[t.id] = (state.counters[t.id] || 0) + 1
+      pushLog(`${t.name} 已拉起（${reason}），pid=${started.pid ?? '?'}`)
       return { ok: true, pid: started.pid ?? null }
     }
-    pushLog(`QQ 启动失败：${started.error}`)
+    pushLog(`${t.name} 拉起失败（${reason}）：${started.error}`)
     return { ok: false, error: started.error }
   }
 
@@ -198,29 +224,31 @@ export function apply(ctx, rawConfig) {
     if (guardBusy) return { skipped: 'busy' }
     guardBusy = true
     try {
-      const qq = await isQQRunning()
-      // SnowLuma 活着 = 它的 WebUI 端口 5099 在监听（比按进程名判断可靠，自己起的也能认出来）
-      const snowlumaPort = Number(cfg.guard.snowluma.port) || 5099
-      const slAlive = await checkPort('127.0.0.1', snowlumaPort)
-      // 桥接 = DSH 这边 8643 上有没有已建立连接（SnowLuma 作为客户端连过来）
-      const bridge = await establishedCount(cfg.guard.bridgePort)
-      state.guard = {
-        at: Date.now(),
-        qq: qq.running,
-        snowluma: slAlive,
-        bridge: bridge.count,
-        bridgeOk: bridge.ok,
-        qqOk: qq.ok,
-      }
-
-      if (cfg.guard.enabled) {
-        if (cfg.guard.snowluma.enabled && !slAlive) {
-          await restartSnowluma(`${snowlumaPort} 没在监听`)
+      const now = Date.now()
+      const results = {}
+      for (const t of cfg.targets) {
+        if (!t.enabled) {
+          results[t.id] = { alive: null, note: '已停用，不体检', at: now }
+          continue
         }
-        if (cfg.guard.qq.enabled && !qq.running) await startQQ()
+        const r = await probeTarget(t)
+        results[t.id] = { alive: !!r.alive, note: r.note, at: now }
+
+        if (!r.alive && t.autoStart && cfg.guard.enabled) {
+          if (cooldownLeft(t) > 0) {
+            results[t.id].note = `${r.note}（冷却中，不重复拉起）`
+          } else {
+            await restartTarget(t, `${r.note}`)
+          }
+        }
       }
+      state.targets = results
+
+      // 桥接连接数仍然看一眼：它说明「协议端有没有真的连到 DS」
+      const bridge = await establishedCount(cfg.guard.bridgePort)
+      state.guard = { at: now, bridge: bridge.count, bridgeOk: bridge.ok }
       save()
-      return { ok: true, guard: state.guard }
+      return { ok: true, targets: results }
     } catch (error) {
       log('warn', `体检失败：${error?.message ?? error}`)
       return { ok: false, error: String(error?.message ?? error) }
@@ -313,7 +341,7 @@ export function apply(ctx, rawConfig) {
     first.unref?.()
     log(
       'info',
-      `守护塔已启动：体检每 ${cfg.guard.intervalSec}s，日备份 ${cfg.backup.dailyAt}，周备份 周${cfg.backup.weeklyDow} ${cfg.backup.weeklyAt}`,
+      `守护塔已启动：${cfg.targets.length} 个目标，体检每 ${cfg.guard.intervalSec}s，日备份 ${cfg.backup.dailyAt}，周备份 周${cfg.backup.weeklyDow} ${cfg.backup.weeklyAt}`,
     )
     return () => {
       clearInterval(timer)
@@ -322,19 +350,29 @@ export function apply(ctx, rawConfig) {
   }, 'watchtower: loop')
 
   // ---------------------------------------------------------------- 面板接口
+  const targetView = (t) => {
+    const s = (state.targets || {})[t.id] || {}
+    return {
+      ...t,
+      describe: describeTarget(t),
+      status: { alive: s.alive ?? null, note: s.note || '', at: s.at || 0 },
+      count: Number(state.counters?.[t.id] || 0),
+      cooldownLeft: cooldownLeft(t),
+    }
+  }
+
   const viewOf = () => ({
     enabled: cfg.enabled,
     guard: {
       enabled: cfg.guard.enabled,
       intervalSec: cfg.guard.intervalSec,
-      qqAuto: cfg.guard.qq.enabled,
-      snowlumaAuto: cfg.guard.snowluma.enabled,
-      snowlumaPort: cfg.guard.snowluma.port,
       bridgePort: cfg.guard.bridgePort,
-      status: state.guard,
-      counters: state.counters,
-      cooldown: state.cooldown,
+      bridge: state.guard.bridge || 0,
+      bridgeOk: state.guard.bridgeOk !== false,
+      at: state.guard.at || 0,
     },
+    targets: cfg.targets.map(targetView),
+    presets: presets(HOME),
     backup: {
       enabled: cfg.backup.enabled,
       snapshot: cfg.backup.snapshot !== false,
@@ -345,9 +383,27 @@ export function apply(ctx, rawConfig) {
       dailyLast: state.dailyLast,
       weeklyLast: state.weeklyLast,
     },
-    log: state.log.slice(-40),
+    log: state.log.slice(-60),
     now: Date.now(),
   })
+
+  const writeOverrides = () => {
+    state.overrides = { ...(state.overrides || {}) }
+    state.overrides.targets = cfg.targets.map((t) => ({ ...t }))
+    state.overrides.guard = {
+      enabled: cfg.guard.enabled,
+      intervalSec: cfg.guard.intervalSec,
+      bridgePort: cfg.guard.bridgePort,
+    }
+    state.overrides.backup = {
+      enabled: cfg.backup.enabled,
+      snapshot: cfg.backup.snapshot,
+      dailyAt: cfg.backup.dailyAt,
+      weeklyDow: cfg.backup.weeklyDow,
+      weeklyAt: cfg.backup.weeklyAt,
+    }
+    save()
+  }
 
   try {
     if (typeof ctx.inject !== 'function') throw new Error('没有 inject 服务')
@@ -372,7 +428,9 @@ export function apply(ctx, rawConfig) {
         webCtx.effect(() => dispose, `watchtower route ${path}`)
       }
 
-      route('/api/watchtower/state', async (req, res) => {
+      // 前缀故意不用 /api：DS 的 Connection 把 /api/* 当自己的 RPC 地盘，
+      // 裸路由塞进去会被 shared handler 抢先处理，永远 404。
+      route('/watchtower/state', async (req, res) => {
         try {
           if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
           return reply(res, 200, viewOf())
@@ -381,53 +439,42 @@ export function apply(ctx, rawConfig) {
         }
       })
 
-      route('/api/watchtower/config', async (req, res) => {
+      route('/watchtower/config', async (req, res) => {
         try {
           if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
           const body = await bodyOf(req)
-          const o = { ...(state.overrides || {}) }
-          o.guard = { ...(o.guard || {}) }
-          o.backup = { ...(o.backup || {}) }
-          if (typeof body.guardEnabled === 'boolean') {
-            cfg.guard.enabled = body.guardEnabled
-            o.guard.enabled = body.guardEnabled
+
+          // ---- 整表替换 / 单个增改 / 删除
+          if (Array.isArray(body.targets)) {
+            cfg.targets = body.targets.map((t) => normalizeTarget(t))
           }
-          if (typeof body.backupEnabled === 'boolean') {
-            cfg.backup.enabled = body.backupEnabled
-            o.backup.enabled = body.backupEnabled
+          if (isObj(body.target)) {
+            const next = normalizeTarget(body.target)
+            const i = cfg.targets.findIndex((t) => t.id === next.id)
+            if (i >= 0) cfg.targets[i] = next
+            else cfg.targets.push(next)
           }
-          if (typeof body.snapshotEnabled === 'boolean') {
-            cfg.backup.snapshot = body.snapshotEnabled
-            o.backup.snapshot = body.snapshotEnabled
+          if (body.removeTargetId) {
+            cfg.targets = cfg.targets.filter((t) => t.id !== String(body.removeTargetId))
           }
-          if (typeof body.qqAuto === 'boolean') {
-            cfg.guard.qq = { ...cfg.guard.qq, enabled: body.qqAuto }
-            o.guard.qq = { ...(o.guard.qq || {}), enabled: body.qqAuto }
-          }
-          if (typeof body.snowlumaAuto === 'boolean') {
-            cfg.guard.snowluma = { ...cfg.guard.snowluma, enabled: body.snowlumaAuto }
-            o.guard.snowluma = { ...(o.guard.snowluma || {}), enabled: body.snowlumaAuto }
-          }
+
+          if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled
+          if (typeof body.guardEnabled === 'boolean') cfg.guard.enabled = body.guardEnabled
+          if (typeof body.backupEnabled === 'boolean') cfg.backup.enabled = body.backupEnabled
+          if (typeof body.snapshotEnabled === 'boolean') cfg.backup.snapshot = body.snapshotEnabled
           if (body.intervalSec !== undefined) {
-            const v = Math.max(30, Number(body.intervalSec) || cfg.guard.intervalSec)
-            cfg.guard.intervalSec = v
-            o.guard.intervalSec = v
+            cfg.guard.intervalSec = Math.max(30, Number(body.intervalSec) || cfg.guard.intervalSec)
           }
-          if (body.dailyAt !== undefined) {
-            cfg.backup.dailyAt = String(body.dailyAt)
-            o.backup.dailyAt = cfg.backup.dailyAt
+          if (body.bridgePort !== undefined) {
+            cfg.guard.bridgePort = Math.max(1, Math.min(65535, Number(body.bridgePort) || cfg.guard.bridgePort))
           }
-          if (body.weeklyAt !== undefined) {
-            cfg.backup.weeklyAt = String(body.weeklyAt)
-            o.backup.weeklyAt = cfg.backup.weeklyAt
-          }
+          if (body.dailyAt !== undefined) cfg.backup.dailyAt = String(body.dailyAt)
+          if (body.weeklyAt !== undefined) cfg.backup.weeklyAt = String(body.weeklyAt)
           if (body.weeklyDow !== undefined) {
-            const v = Math.min(6, Math.max(0, Number(body.weeklyDow) || 0))
-            cfg.backup.weeklyDow = v
-            o.backup.weeklyDow = v
+            cfg.backup.weeklyDow = Math.min(6, Math.max(0, Number(body.weeklyDow) || 0))
           }
-          state.overrides = o
-          save()
+
+          writeOverrides()
           pushLog('面板改了设置')
           return reply(res, 200, viewOf())
         } catch (error) {
@@ -435,35 +482,61 @@ export function apply(ctx, rawConfig) {
         }
       })
 
-      route('/api/watchtower/action', async (req, res) => {
+      route('/watchtower/action', async (req, res) => {
         try {
           if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
           const body = await bodyOf(req)
           const type = String(body.type || '')
+          const targetId = String(body.targetId || '')
+
           if (type === 'check') {
             const r = await runGuard('panel')
             return reply(res, 200, { ok: r.ok !== false, result: r, state: viewOf() })
-          }
-          if (type === 'start-qq') {
-            const r = await startQQ()
-            return reply(res, 200, { ok: r.ok, result: r, state: viewOf() })
-          }
-          if (type === 'restart-snowluma') {
-            const r = await restartSnowluma('面板手动')
-            return reply(res, 200, { ok: r.ok, result: r, state: viewOf() })
           }
           if (type === 'backup') {
             const arg = body.arg === 'weekly' ? 'weekly' : 'daily'
             const r = await runBackup(arg)
             return reply(res, 200, { ok: r.ok, result: r, state: viewOf() })
           }
+
+          const t = findTarget(targetId)
+          if (['start', 'restart', 'stop', 'test'].includes(type)) {
+            if (!t) return reply(res, 400, { error: `没有这个目标：${targetId}` })
+            if (type === 'test') {
+              const r = await probeTarget(t)
+              return reply(res, 200, { ok: true, result: r, state: viewOf() })
+            }
+            if (type === 'start') {
+              const r = await startTarget(t)
+              if (r.ok) {
+                state.counters[t.id] = (state.counters[t.id] || 0) + 1
+                pushLog(`${t.name} 手动拉起，pid=${r.pid ?? '?'}`)
+              } else {
+                pushLog(`${t.name} 手动拉起失败：${r.error}`)
+              }
+              save()
+              return reply(res, 200, { ok: !!r.ok, result: r, state: viewOf() })
+            }
+            if (type === 'restart') {
+              const r = await restartTarget(t, '面板手动')
+              save()
+              return reply(res, 200, { ok: !!r.ok, result: r, state: viewOf() })
+            }
+            if (type === 'stop') {
+              const r = await stopTarget(t)
+              pushLog(`${t.name} 手动停止：${r.ok ? '已停' : r.error || '失败'}`)
+              save()
+              return reply(res, 200, { ok: !!r.ok, result: r, state: viewOf() })
+            }
+          }
+
           return reply(res, 400, { error: `不认识的动作：${type}` })
         } catch (error) {
           return reply(res, 400, { error: error?.message ?? String(error) })
         }
       })
 
-      log('info', '面板接口已注册：/api/watchtower/*')
+      log('info', '面板接口已注册：/watchtower/*')
     })
   } catch (error) {
     log('warn', `面板接口注册失败：${error?.message ?? error}`)
@@ -471,4 +544,4 @@ export function apply(ctx, rawConfig) {
 }
 
 /** 给自测用：暴露纯函数 */
-export const __internals = { mergeConfig, DEFAULTS }
+export const __internals = { mergeConfig, DEFAULTS, normalizeTarget, migrateLegacy, describeTarget, presets, newId }

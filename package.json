@@ -1,7 +1,7 @@
 {
   "name": "dsh-watchtower-cj",
-  "version": "0.1.3",
-  "description": "守护塔：把 DS 的自动备份、QQ/SnowLuma 自愈和开关面板收进一个插件，不再依赖桌面 bat 和 Windows 计划任务。",
+  "version": "0.2.0",
+  "description": "守护塔：DS 自动备份 + 可自定义的守护目标（谁该活着、怎么探活、掉了怎么拉起）+ 面板。QQ、SnowLuma、NapCat、微信、自建 HTTP 桥都能配成目标，不再写死某一条链路。",
   "license": "MIT",
   "repository": {
     "type": "git",

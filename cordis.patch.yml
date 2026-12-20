@@ -7,19 +7,30 @@
         guard:
           enabled: true
           intervalSec: 120
-          qq:
-            # 默认只报告 QQ 在不在，不自动把它弹出来（启动 QQ 会弹登录框，容易吓人）
-            enabled: false
-            # 要用「自动拉起 QQ」时填你自己的 QQ.exe 路径，例如：
-            # exe: 'D:/Tencent/QQ/QQ.exe'
-            exe: ''
-          snowluma:
-            enabled: true
-            # 默认按「当前用户主目录/SnowLuma/app」推导，装在别处就自己改
-            # dir: 'C:/Users/你的用户名/SnowLuma/app'
-            # nodeExe: 'C:/Users/你的用户名/SnowLuma/app/node.exe'
-            port: 5099
+          # 桥接端口：只看「有几条已建立连接」，用来判断协议端有没有真的连到 DS
           bridgePort: 8643
+        # targets 是「守护目标」列表。不写就用内置的两条（SnowLuma + QQ，按当前用户主目录推导）。
+        # 面板上加/改/删的目标优先于这里；这里留空即可。
+        #
+        # 想手写的话，一条目标长这样：
+        #
+        # targets:
+        #   - id: wechat
+        #     name: 微信
+        #     enabled: true
+        #     autoStart: false          # 掉了要不要自动拉起
+        #     cooldownSec: 600          # 两次拉起之间至少隔多久
+        #     check:                    # 怎么判断还活着
+        #       kind: process           # port / process / cmdline / http / command
+        #       image: WeChat.exe
+        #     start:                    # 掉了怎么拉起来
+        #       kind: spawn             # spawn / shell / none
+        #       exe: 'D:/Tencent/WeChat/WeChat.exe'
+        #       args: []
+        #       cwd: ''
+        #     stop:                     # 重启前怎么停掉
+        #       kind: process           # cmdline / process / none
+        #       image: WeChat.exe
         backup:
           enabled: true
           dailyAt: '04:00'
@@ -27,6 +38,6 @@
           weeklyAt: '04:30'
           # python 默认取 ~/.dsh/dsh-runtimes/dsh-primary-runtime/... 下的解释器
           # 备份脚本路径必须自己填，留空 = 不做定时备份，例如：
-          # maintenance: 'C:/dsh-data/tools/maintenance.py'
+          # maintenance: 'C:/你的数据目录/tools/maintenance.py'
           maintenance: ''
           timeoutSec: 900
