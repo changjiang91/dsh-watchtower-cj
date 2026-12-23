@@ -163,9 +163,9 @@ export function apply(ctx, rawConfig) {
   const saveNow = () => {
     try {
       mkdirSync(home, { recursive: true })
-      const tmp = `${stateFile}.tmp`
-      writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8')
-      renameSync(tmp, stateFile)
+      // 2026-12-22 修：本机删除动作会被转进回收站，原来「写 .tmp 再 rename 覆盖」
+      //   等于每次存盘都往回收站扔一份旧状态。改成原地覆盖写，不产生临时文件。
+      writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8')
     } catch (error) {
       log('warn', `状态写盘失败：${error?.message ?? error}`)
     }
